@@ -1,0 +1,1049 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getFirestore, doc, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, writeBatch, getDocs } from 'firebase/firestore';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import Chart from 'chart.js/auto';
+
+// Ensure all necessary dependencies are imported for a self-contained React app.
+// We are using a CDN for Chart.js and Font Awesome for simplicity.
+
+const getFirebaseConfig = () => {
+    try {
+        if (typeof __firebase_config !== 'undefined') {
+            return JSON.parse(__firebase_config);
+        }
+    } catch (e) {
+        console.error("Помилка при парсингу __firebase_config:", e);
+    }
+    return {};
+};
+
+const getAppId = () => {
+    if (typeof __app_id !== 'undefined') {
+        return __app_id;
+    }
+    return 'default-app-id';
+};
+
+const getInitialAuthToken = () => {
+    if (typeof __initial_auth_token !== 'undefined') {
+        return __initial_auth_token;
+    }
+    return null;
+};
+
+const App = () => {
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [doctors, setDoctors] = useState([]);
+    const [ambulatories, setAmbulatories] = useState([]);
+    const [editMode, setEditMode] = useState(false);
+    const [editId, setEditId] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
+    const [currentView, setCurrentView] = useState('main');
+    const [showConfirmModal, setShowConfirmModal] = useState(false);
+    
+    // Admin panel specific state
+    const [password, setPassword] = useState('');
+    const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(false);
+    const [loginError, setLoginError] = useState('');
+
+    // Form state
+    const [doctorName, setDoctorName] = useState('');
+    const [age0_5, setAge0_5] = useState('');
+    const [age6_17, setAge6_17] = useState('');
+    const [age18_39, setAge18_39] = useState('');
+    const [age40_65, setAge40_65] = useState('');
+    const [age65plus, setAge65plus] = useState('');
+    const [ambulatory, setAmbulatory] = useState('');
+    
+    // Filter state
+    const [filterDoctor, setFilterDoctor] = useState('');
+    const [filterAmbulatory, setFilterAmbulatory] = useState('');
+    
+    // Chart
+    const chartRef = useRef(null);
+    const chartInstance = useRef(null);
+
+    const appId = getAppId();
+
+    // Firebase Initialization and Authentication
+    useEffect(() => {
+        const initializeFirebase = async () => {
+            try {
+                const firebaseConfig = getFirebaseConfig();
+                if (Object.keys(firebaseConfig).length === 0) {
+                    throw new Error("Не знайдено Firebase config.");
+                }
+
+                const app = initializeApp(firebaseConfig);
+                const firestore = getFirestore(app);
+                const firebaseAuth = getAuth(app);
+                setDb(firestore);
+                setAuth(firebaseAuth);
+
+                const initialAuthToken = getInitialAuthToken();
+                if (initialAuthToken) {
+                    try {
+                        await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                    } catch (e) {
+                        console.error("Помилка під час входу за допомогою спеціального токена:", e);
+                        await signInAnonymously(firebaseAuth);
+                    }
+                } else {
+                    await signInAnonymously(firebaseAuth);
+                }
+
+                const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
+                    setUserId(user ? user.uid : null);
+                    setIsAuthReady(true);
+                });
+                return () => unsubscribe();
+            } catch (e) {
+                console.error("Помилка ініціалізації Firebase:", e);
+                setError("Помилка ініціалізації Firebase. Перевірте конфігурацію.");
+                setLoading(false);
+            }
+        };
+
+        initializeFirebase();
+    }, []);
+
+    // Fetch and listen for data changes
+    useEffect(() => {
+        if (!isAuthReady || !db || !userId) return;
+
+        setLoading(true);
+        setError(null);
+
+        const privateDataPath = `/artifacts/${appId}/users/${userId}/medstats`;
+        const q = collection(db, privateDataPath);
+        
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const doctorsList = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            }));
+            
+            setDoctors(doctorsList);
+            
+            const uniqueAmbulatories = [...new Set(doctorsList.map(d => d.ambulatory))];
+            setAmbulatories(uniqueAmbulatories.sort());
+            
+            setLoading(false);
+        }, (err) => {
+            console.error("Помилка отримання даних з Firestore:", err);
+            setError("Не вдалося отримати дані з бази даних. Спробуйте пізніше.");
+            setLoading(false);
+        });
+
+        return () => unsubscribe();
+    }, [isAuthReady, db, userId, appId]);
+
+    // Update the chart whenever filteredDoctors changes
+    useEffect(() => {
+        if (!chartRef.current || filteredDoctors.length === 0) return;
+        
+        const data = [
+            filteredTotals.age0_5,
+            filteredTotals.age6_17,
+            filteredTotals.age18_39,
+            filteredTotals.age40_65,
+            filteredTotals.age65plus
+        ];
+
+        if (chartInstance.current) {
+            chartInstance.current.data.datasets[0].data = data;
+            chartInstance.current.update();
+        } else {
+            const ctx = chartRef.current.getContext('2d');
+            chartInstance.current = new Chart(ctx, {
+                type: 'pie',
+                data: {
+                    labels: ['0-5 років', '6-17 років', '18-39 років', '40-65 років', '65+ років'],
+                    datasets: [{
+                        label: 'Кількість декларацій',
+                        data: data,
+                        backgroundColor: [
+                            'rgba(255, 99, 132, 0.8)',
+                            'rgba(54, 162, 235, 0.8)',
+                            'rgba(255, 206, 86, 0.8)',
+                            'rgba(75, 192, 192, 0.8)',
+                            'rgba(153, 102, 255, 0.8)'
+                        ],
+                        borderColor: '#fff',
+                        borderWidth: 2
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    plugins: {
+                        legend: {
+                            position: 'top',
+                            labels: {
+                                font: {
+                                    size: 14
+                                }
+                            }
+                        },
+                        tooltip: {
+                            callbacks: {
+                                label: function(context) {
+                                    let label = context.label || '';
+                                    if (label) {
+                                        label += ': ';
+                                    }
+                                    if (context.parsed !== null) {
+                                        const total = context.dataset.data.reduce((sum, value) => sum + value, 0);
+                                        const percentage = total > 0 ? ((context.parsed / total) * 100).toFixed(2) : 0;
+                                        label += `${context.parsed.toLocaleString()} (${percentage}%)`;
+                                    }
+                                    return label;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }, [doctors, filterAmbulatory, filterDoctor]);
+
+
+    // Handle form submission (add/update)
+    const handleFormSubmit = async (e) => {
+        e.preventDefault();
+        
+        if (!db) {
+            setError("База даних не ініціалізована.");
+            return;
+        }
+
+        const data = {
+            doctor: doctorName,
+            ambulatory: ambulatory,
+            age0_5: parseInt(age0_5) || 0,
+            age6_17: parseInt(age6_17) || 0,
+            age18_39: parseInt(age18_39) || 0,
+            age40_65: parseInt(age40_65) || 0,
+            age65plus: parseInt(age65plus) || 0,
+            total: (parseInt(age0_5) || 0) + (parseInt(age6_17) || 0) + (parseInt(age18_39) || 0) + (parseInt(age40_65) || 0) + (parseInt(age65plus) || 0)
+        };
+        
+        const privateDataPath = `/artifacts/${appId}/users/${userId}/medstats`;
+
+        try {
+            if (editMode && editId) {
+                await updateDoc(doc(db, privateDataPath, editId), data);
+                // Using a simple message box instead of alert()
+                showUserMessage("Дані успішно оновлено!");
+            } else {
+                await addDoc(collection(db, privateDataPath), data);
+                // Using a simple message box instead of alert()
+                showUserMessage("Дані успішно додано!");
+            }
+            // Reset form
+            setDoctorName('');
+            setAmbulatory('');
+            setAge0_5('');
+            setAge6_17('');
+            setAge18_39('');
+            setAge40_65('');
+            setAge65plus('');
+            setEditMode(false);
+            setEditId(null);
+        } catch (e) {
+            console.error("Помилка під час збереження даних:", e);
+            // Using a simple message box instead of alert()
+            showUserMessage("Помилка під час збереження даних. Спробуйте ще раз.");
+        }
+    };
+    
+    // Set form fields for editing
+    const startEdit = (doctor) => {
+        setDoctorName(doctor.doctor);
+        setAmbulatory(doctor.ambulatory);
+        setAge0_5(doctor.age0_5.toString());
+        setAge6_17(doctor.age6_17.toString());
+        setAge18_39(doctor.age18_39.toString());
+        setAge40_65(doctor.age40_65.toString());
+        setAge65plus(doctor.age65plus.toString());
+        setEditMode(true);
+        setEditId(doctor.id);
+    };
+
+    // Cancel edit mode
+    const cancelEdit = () => {
+        setDoctorName('');
+        setAmbulatory('');
+        setAge0_5('');
+        setAge6_17('');
+        setAge18_39('');
+        setAge40_65('');
+        setAge65plus('');
+        setEditMode(false);
+        setEditId(null);
+    };
+
+    // Delete a document
+    const deleteDoctor = async (id) => {
+        if (!db) {
+            setError("База даних не ініціалізована.");
+            return;
+        }
+
+        const privateDataPath = `/artifacts/${appId}/users/${userId}/medstats`;
+        try {
+            await deleteDoc(doc(db, privateDataPath, id));
+            showUserMessage("Запис успішно видалено.");
+        } catch (e) {
+            console.error("Помилка під час видалення запису:", e);
+            showUserMessage("Помилка під час видалення запису. Спробуйте ще раз.");
+        }
+    };
+    
+    // Handle CSV file import
+    const handleFileImport = (e) => {
+        const file = e.target.files[0];
+        if (file) {
+            const reader = new FileReader();
+            reader.onload = async (event) => {
+                const text = event.target.result;
+                const rows = text.split('\n').slice(1); // Skip header row
+                
+                if (!db) {
+                    setError("База даних не ініціалізована.");
+                    return;
+                }
+                const privateDataPath = `/artifacts/${appId}/users/${userId}/medstats`;
+                
+                try {
+                    for (const row of rows) {
+                        const [doctor, ambulatory, age0_5, age6_17, age18_39, age40_65, age65plus] = row.split(';');
+                        if (doctor) {
+                            const data = {
+                                doctor: doctor.trim(),
+                                ambulatory: ambulatory ? ambulatory.trim() : '',
+                                age0_5: parseInt(age0_5) || 0,
+                                age6_17: parseInt(age6_17) || 0,
+                                age18_39: parseInt(age18_39) || 0,
+                                age40_65: parseInt(age40_65) || 0,
+                                age65plus: parseInt(age65plus) || 0,
+                                total: (parseInt(age0_5) || 0) + (parseInt(age6_17) || 0) + (parseInt(age18_39) || 0) + (parseInt(age40_65) || 0) + (parseInt(age65plus) || 0)
+                            };
+                            await addDoc(collection(db, privateDataPath), data);
+                        }
+                    }
+                    showUserMessage("Дані успішно імпортовано!");
+                } catch (e) {
+                    console.error("Помилка під час імпорту файлу:", e);
+                    showUserMessage("Помилка під час імпорту файлу. Перевірте формат.");
+                }
+            };
+            reader.readAsText(file);
+        }
+    };
+    
+    // Handle data export to CSV
+    const handleDataExport = () => {
+        if (doctors.length === 0) {
+            showUserMessage("Немає даних для експорту.");
+            return;
+        }
+
+        const headers = ["Лікар", "Амбулаторія", "0-5 років", "6-17 років", "18-39 років", "40-65 років", "65+ років", "Всього"];
+        const rows = doctors.map(doc => [
+            doc.doctor,
+            doc.ambulatory,
+            doc.age0_5,
+            doc.age6_17,
+            doc.age18_39,
+            doc.age40_65,
+            doc.age65plus,
+            doc.total
+        ].join(';'));
+
+        const csvContent = headers.join(';') + '\n' + rows.join('\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement("a");
+        const url = URL.createObjectURL(blob);
+        link.setAttribute("href", url);
+        link.setAttribute("download", "medstats.csv");
+        link.style.visibility = 'hidden';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        showUserMessage("Дані успішно експортовано в medstats.csv!");
+    };
+    
+    // Handle deleting all data
+    const handleClearAllData = async () => {
+        if (!db || !userId) {
+            setError("База даних не ініціалізована.");
+            return;
+        }
+
+        const privateDataPath = `/artifacts/${appId}/users/${userId}/medstats`;
+        const q = query(collection(db, privateDataPath));
+        
+        try {
+            const querySnapshot = await getDocs(q);
+            const batch = writeBatch(db);
+            querySnapshot.forEach((doc) => {
+                batch.delete(doc.ref);
+            });
+            await batch.commit();
+            showUserMessage("Всі дані успішно видалено.");
+            setShowConfirmModal(false);
+        } catch (e) {
+            console.error("Помилка під час очищення даних:", e);
+            showUserMessage("Помилка під час очищення даних. Спробуйте ще раз.");
+            setShowConfirmModal(false);
+        }
+    };
+    
+    const showUserMessage = (message) => {
+        const modal = document.createElement('div');
+        modal.innerHTML = `<div style="position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); display: flex; justify-content: center; align-items: center; z-index: 1000;">
+                            <div style="background: white; padding: 20px; border-radius: 8px; text-align: center; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;">
+                                <p>${message}</p>
+                                <button onclick="this.parentElement.parentElement.remove()" style="margin-top: 15px; padding: 8px 15px; border: none; border-radius: 5px; background: #1a76d2; color: white; cursor: pointer;">OK</button>
+                            </div>
+                        </div>`;
+        document.body.appendChild(modal);
+    };
+
+    // Function to handle admin panel login
+    const handleAdminLogin = () => {
+        // NOTE: This is a simple, hardcoded password check for demonstration purposes.
+        if (password === '1804') {
+            setIsAdminLoggedIn(true);
+            setLoginError('');
+            setPassword('');
+        } else {
+            setLoginError('Неправильний пароль.');
+        }
+    };
+    
+    // Function to handle admin panel logout
+    const handleAdminLogout = () => {
+        setIsAdminLoggedIn(false);
+        setPassword('');
+        setLoginError('');
+    };
+
+    const resetFilters = () => {
+        setFilterDoctor('');
+        setFilterAmbulatory('');
+    };
+
+    const filteredDoctors = doctors.filter(doctor => {
+        const matchesDoctor = doctor.doctor.toLowerCase().includes(filterDoctor.toLowerCase());
+        const matchesAmbulatory = filterAmbulatory === '' || doctor.ambulatory === filterAmbulatory;
+        return matchesDoctor && matchesAmbulatory;
+    }).sort((a, b) => a.doctor.localeCompare(b.doctor));
+    
+    const filteredTotals = filteredDoctors.reduce((acc, current) => {
+        acc.age0_5 += current.age0_5;
+        acc.age6_17 += current.age6_17;
+        acc.age18_39 += current.age18_39;
+        acc.age40_65 += current.age40_65;
+        acc.age65plus += current.age65plus;
+        acc.total += current.total;
+        return acc;
+    }, {
+        age0_5: 0,
+        age6_17: 0,
+        age18_39: 0,
+        age40_65: 0,
+        age65plus: 0,
+        total: 0
+    });
+
+    const styles = {
+        appContainer: {
+            fontFamily: "'Segoe UI', Tahoma, Geneva, Verdana, sans-serif",
+            backgroundColor: '#f0f2f5',
+            color: '#333',
+            minHeight: '100vh',
+            boxSizing: 'border-box'
+        },
+        mainContent: {
+            padding: '20px'
+        },
+        header: {
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: '20px',
+            flexWrap: 'wrap',
+            gap: '10px'
+        },
+        title: {
+            fontSize: '2rem',
+            fontWeight: 'bold',
+            color: '#1a76d2'
+        },
+        userIdContainer: {
+            backgroundColor: '#fff',
+            padding: '8px 15px',
+            borderRadius: '8px',
+            boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
+            fontSize: '0.9rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px'
+        },
+        copyIcon: {
+            cursor: 'pointer',
+            color: '#1a76d2'
+        },
+        dashboard: {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+            gap: '15px',
+            marginBottom: '30px'
+        },
+        card: {
+            backgroundColor: '#fff',
+            borderRadius: '12px',
+            boxShadow: '0 4px 8px rgba(0,0,0,0.1)',
+            padding: '20px',
+            textAlign: 'center',
+            transition: 'transform 0.2s',
+            cursor: 'pointer'
+        },
+        cardTitle: {
+            fontSize: '1rem',
+            color: '#6c757d',
+            marginBottom: '5px'
+        },
+        cardValue: {
+            fontSize: '1.8rem',
+            fontWeight: 'bold',
+            color: '#333'
+        },
+        flexContainer: {
+            display: 'flex',
+            gap: '20px',
+            flexWrap: 'wrap'
+        },
+        formSection: {
+            flex: '1 1 400px',
+            backgroundColor: '#fff',
+            borderRadius: '12px',
+            boxShadow: '0 4px 8px rgba(0,0,0,0.1)',
+            padding: '20px',
+            height: 'fit-content'
+        },
+        form: {
+            display: 'grid',
+            gap: '15px'
+        },
+        formGroup: {
+            display: 'flex',
+            flexDirection: 'column'
+        },
+        label: {
+            marginBottom: '5px',
+            fontWeight: 'bold',
+            color: '#555'
+        },
+        input: {
+            padding: '10px',
+            borderRadius: '6px',
+            border: '1px solid #ddd',
+            fontSize: '1rem',
+            transition: 'border-color 0.2s',
+            boxSizing: 'border-box'
+        },
+        buttonGroup: {
+            display: 'flex',
+            gap: '10px',
+            marginTop: '10px'
+        },
+        button: {
+            padding: '12px 20px',
+            borderRadius: '8px',
+            border: 'none',
+            color: '#fff',
+            fontWeight: 'bold',
+            cursor: 'pointer',
+            transition: 'background-color 0.2s, transform 0.1s'
+        },
+        primaryButton: {
+            backgroundColor: '#1a76d2'
+        },
+        dangerButton: {
+            backgroundColor: '#f44336'
+        },
+        secondaryButton: {
+            backgroundColor: '#4caf50'
+        },
+        tableSection: {
+            flex: '1 1 600px',
+            backgroundColor: '#fff',
+            borderRadius: '12px',
+            boxShadow: '0 4px 8px rgba(0,0,0,0.1)',
+            padding: '20px'
+        },
+        tableContainer: {
+            overflowX: 'auto',
+            marginTop: '20px'
+        },
+        table: {
+            width: '100%',
+            borderCollapse: 'collapse'
+        },
+        tableHeader: {
+            backgroundColor: '#f8f9fa'
+        },
+        tableHeaderCell: {
+            padding: '12px 15px',
+            textAlign: 'left',
+            color: '#6c757d',
+            fontSize: '0.9rem',
+            fontWeight: 'bold'
+        },
+        tableRow: {
+            borderBottom: '1px solid #eee'
+        },
+        tableCell: {
+            padding: '12px 15px',
+            verticalAlign: 'middle'
+        },
+        actionsCell: {
+            display: 'flex',
+            gap: '5px'
+        },
+        editIcon: {
+            color: '#ff9800',
+            cursor: 'pointer'
+        },
+        deleteIcon: {
+            color: '#f44336',
+            cursor: 'pointer'
+        },
+        footer: {
+            marginTop: '20px',
+            textAlign: 'center',
+            color: '#6c757d',
+            fontSize: '0.8rem'
+        },
+        error: {
+            color: '#f44336',
+            fontWeight: 'bold',
+            textAlign: 'center',
+            marginTop: '20px'
+        },
+        loading: {
+            textAlign: 'center',
+            fontSize: '1.5rem',
+            marginTop: '50px',
+            color: '#1a76d2'
+        },
+        nav: {
+            backgroundColor: '#1a76d2',
+            padding: '10px 20px',
+            borderRadius: '0 0 12px 12px',
+            boxShadow: '0 4px 8px rgba(0,0,0,0.1)',
+            display: 'flex',
+            justifyContent: 'center',
+            gap: '20px',
+            marginBottom: '20px'
+        },
+        navButton: {
+            backgroundColor: 'transparent',
+            border: 'none',
+            color: 'white',
+            fontSize: '1.1rem',
+            padding: '10px 15px',
+            cursor: 'pointer',
+            transition: 'background-color 0.2s',
+            borderRadius: '8px'
+        },
+        navButtonActive: {
+            backgroundColor: '#0d47a1'
+        },
+        modalOverlay: {
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: 'rgba(0,0,0,0.5)',
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            zIndex: 1000
+        },
+        modalContent: {
+            backgroundColor: '#fff',
+            padding: '30px',
+            borderRadius: '12px',
+            textAlign: 'center',
+            width: '90%',
+            maxWidth: '400px',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.2)'
+        },
+        filterSection: {
+            backgroundColor: '#fff',
+            borderRadius: '12px',
+            boxShadow: '0 4px 8px rgba(0,0,0,0.1)',
+            padding: '20px',
+            marginBottom: '20px',
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+            gap: '20px'
+        }
+    };
+
+    if (!isAuthReady) {
+        return (
+            <div style={{ ...styles.appContainer, textAlign: 'center', paddingTop: '50px' }}>
+                <p style={styles.loading}>Завантаження...</p>
+            </div>
+        );
+    }
+    
+    const copyUserIdToClipboard = () => {
+        if (userId) {
+            const tempInput = document.createElement('input');
+            tempInput.value = userId;
+            document.body.appendChild(tempInput);
+            tempInput.select();
+            document.execCommand('copy');
+            document.body.removeChild(tempInput);
+            showUserMessage("Ідентифікатор користувача скопійовано!");
+        }
+    };
+    
+    return (
+        <div style={styles.appContainer}>
+            <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+            <nav style={styles.nav}>
+                <button
+                    style={{ ...styles.navButton, ...(currentView === 'main' ? styles.navButtonActive : {}) }}
+                    onClick={() => setCurrentView('main')}
+                >
+                    <i className="fa-solid fa-table"></i> Головна
+                </button>
+                <button
+                    style={{ ...styles.navButton, ...(currentView === 'admin' ? styles.navButtonActive : {}) }}
+                    onClick={() => setCurrentView('admin')}
+                >
+                    <i className="fa-solid fa-user-gear"></i> Адмін панель
+                </button>
+            </nav>
+
+            <div style={styles.mainContent}>
+                <header style={styles.header}>
+                    <h1 style={styles.title}>КНП "ЦПМСД№5 м. Вінниці"</h1>
+                    {userId && (
+                        <div style={styles.userIdContainer}>
+                            Ваш ідентифікатор користувача:
+                            <code style={{ fontSize: '0.9rem' }}>{userId}</code>
+                            <span style={styles.copyIcon} onClick={copyUserIdToClipboard}>
+                                <i className="fa-regular fa-copy"></i>
+                            </span>
+                        </div>
+                    )}
+                </header>
+
+                {error && <div style={styles.error}>{error}</div>}
+
+                {currentView === 'main' && (
+                    <>
+                        <section style={styles.dashboard}>
+                            <div style={styles.card}>
+                                <div style={styles.cardTitle}>Загальна кількість декларацій</div>
+                                <div style={styles.cardValue}>{filteredTotals.total.toLocaleString()}</div>
+                            </div>
+                            <div style={styles.card}>
+                                <div style={styles.cardTitle}>0-5 років</div>
+                                <div style={styles.cardValue}>{filteredTotals.age0_5.toLocaleString()}</div>
+                            </div>
+                            <div style={styles.card}>
+                                <div style={styles.cardTitle}>6-17 років</div>
+                                <div style={styles.cardValue}>{filteredTotals.age6_17.toLocaleString()}</div>
+                            </div>
+                            <div style={styles.card}>
+                                <div style={styles.cardTitle}>18-39 років</div>
+                                <div style={styles.cardValue}>{filteredTotals.age18_39.toLocaleString()}</div>
+                            </div>
+                            <div style={styles.card}>
+                                <div style={styles.cardTitle}>40-65 років</div>
+                                <div style={styles.cardValue}>{filteredTotals.age40_65.toLocaleString()}</div>
+                            </div>
+                            <div style={styles.card}>
+                                <div style={styles.cardTitle}>65+ років</div>
+                                <div style={styles.cardValue}>{filteredTotals.age65plus.toLocaleString()}</div>
+                            </div>
+                        </section>
+                        
+                        <div style={{...styles.flexContainer, alignItems: 'stretch'}}>
+                            <section style={{...styles.tableSection, flex: '2'}}>
+                                <h2 style={{ fontSize: '1.5rem', marginBottom: '20px', borderBottom: '2px solid #ddd', paddingBottom: '10px' }}>
+                                    Таблиця даних
+                                </h2>
+                                <div style={styles.filterSection}>
+                                    <div style={styles.formGroup}>
+                                        <label htmlFor="filterDoctor" style={styles.label}>Фільтр за лікарем</label>
+                                        <input
+                                            type="text"
+                                            id="filterDoctor"
+                                            value={filterDoctor}
+                                            onChange={(e) => setFilterDoctor(e.target.value)}
+                                            placeholder="Введіть ПІБ лікаря"
+                                            style={styles.input}
+                                        />
+                                    </div>
+                                    <div style={styles.formGroup}>
+                                        <label htmlFor="filterAmbulatory" style={styles.label}>Фільтр за амбулаторією</label>
+                                        <select
+                                            id="filterAmbulatory"
+                                            value={filterAmbulatory}
+                                            onChange={(e) => setFilterAmbulatory(e.target.value)}
+                                            style={styles.input}
+                                        >
+                                            <option value="">Всі амбулаторії</option>
+                                            {ambulatories.map((amb, index) => (
+                                                <option key={index} value={amb}>{amb}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <button
+                                        onClick={resetFilters}
+                                        style={{ ...styles.button, ...styles.secondaryButton, alignSelf: 'flex-end', padding: '10px 15px' }}
+                                    >
+                                        Скинути фільтри
+                                    </button>
+                                </div>
+                                
+                                {loading ? (
+                                    <div style={styles.loading}>Завантаження даних...</div>
+                                ) : (
+                                    <div style={styles.tableContainer}>
+                                        <table style={styles.table}>
+                                            <thead style={styles.tableHeader}>
+                                                <tr style={styles.tableRow}>
+                                                    <th style={styles.tableHeaderCell}>Лікар</th>
+                                                    <th style={styles.tableHeaderCell}>Амбулаторія</th>
+                                                    <th style={styles.tableHeaderCell}>0-5 років</th>
+                                                    <th style={styles.tableHeaderCell}>6-17 років</th>
+                                                    <th style={styles.tableHeaderCell}>18-39 років</th>
+                                                    <th style={styles.tableHeaderCell}>40-65 років</th>
+                                                    <th style={styles.tableHeaderCell}>65+ років</th>
+                                                    <th style={styles.tableHeaderCell}>Всього</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {filteredDoctors.map(doctor => (
+                                                    <tr key={doctor.id} style={styles.tableRow}>
+                                                        <td style={styles.tableCell}>{doctor.doctor}</td>
+                                                        <td style={styles.tableCell}>{doctor.ambulatory}</td>
+                                                        <td style={styles.tableCell}>{doctor.age0_5}</td>
+                                                        <td style={styles.tableCell}>{doctor.age6_17}</td>
+                                                        <td style={styles.tableCell}>{doctor.age18_39}</td>
+                                                        <td style={styles.tableCell}>{doctor.age40_65}</td>
+                                                        <td style={styles.tableCell}>{doctor.age65plus}</td>
+                                                        <td style={styles.tableCell}>{doctor.total}</td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )}
+                            </section>
+                            <section style={{...styles.tableSection, flex: '1', display: 'flex', flexDirection: 'column', justifyContent: 'center'}}>
+                                <h2 style={{ fontSize: '1.5rem', marginBottom: '20px', borderBottom: '2px solid #ddd', paddingBottom: '10px', textAlign: 'center' }}>
+                                    Розподіл за віком
+                                </h2>
+                                <div style={{width: '100%', maxWidth: '400px', margin: 'auto'}}>
+                                    <canvas ref={chartRef}></canvas>
+                                </div>
+                            </section>
+                        </div>
+                    </>
+                )}
+                
+                {currentView === 'admin' && (
+                    <div style={styles.flexContainer}>
+                        {!isAdminLoggedIn ? (
+                            <section style={{...styles.formSection, flex: '1 1 auto', margin: 'auto'}}>
+                                <h2 style={{ fontSize: '1.5rem', marginBottom: '20px', borderBottom: '2px solid #ddd', paddingBottom: '10px' }}>
+                                    Вхід до панелі адміністратора
+                                </h2>
+                                <div style={{display: 'flex', flexDirection: 'column', gap: '15px'}}>
+                                    <p>Введіть пароль для доступу:</p>
+                                    <input
+                                        type="password"
+                                        value={password}
+                                        onChange={(e) => setPassword(e.target.value)}
+                                        placeholder="Введіть пароль"
+                                        style={styles.input}
+                                    />
+                                    {loginError && <p style={{color: '#f44336'}}>{loginError}</p>}
+                                    <button onClick={handleAdminLogin} style={{ ...styles.button, ...styles.primaryButton }}>
+                                        Увійти
+                                    </button>
+                                </div>
+                            </section>
+                        ) : (
+                            <>
+                                <section style={styles.formSection}>
+                                    <h2 style={{ fontSize: '1.5rem', marginBottom: '20px', borderBottom: '2px solid #ddd', paddingBottom: '10px' }}>
+                                        {editMode ? 'Редагувати запис' : 'Додати новий запис'}
+                                    </h2>
+                                    <form onSubmit={handleFormSubmit} style={styles.form}>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="doctorName" style={styles.label}>ПІБ Лікаря</label>
+                                            <input type="text" id="doctorName" value={doctorName} onChange={(e) => setDoctorName(e.target.value)} style={styles.input} required />
+                                        </div>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="ambulatory" style={styles.label}>Амбулаторія</label>
+                                            <select id="ambulatory" value={ambulatory} onChange={(e) => setAmbulatory(e.target.value)} style={styles.input} required>
+                                                <option value="">Оберіть або введіть нову</option>
+                                                {ambulatories.map((amb, index) => (
+                                                    <option key={index} value={amb}>{amb}</option>
+                                                ))}
+                                                <option value="Ввести нову...">Ввести нову...</option>
+                                            </select>
+                                            {ambulatory === 'Ввести нову...' && (
+                                                <input
+                                                    type="text"
+                                                    value={ambulatory}
+                                                    onChange={(e) => setAmbulatory(e.target.value)}
+                                                    placeholder="Введіть назву амбулаторії"
+                                                    style={{...styles.input, marginTop: '10px'}}
+                                                    required
+                                                />
+                                            )}
+                                        </div>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="age0_5" style={styles.label}>Кількість декларацій (0-5 років)</label>
+                                            <input type="number" id="age0_5" value={age0_5} onChange={(e) => setAge0_5(e.target.value)} style={styles.input} required min="0" />
+                                        </div>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="age6_17" style={styles.label}>Кількість декларацій (6-17 років)</label>
+                                            <input type="number" id="age6_17" value={age6_17} onChange={(e) => setAge6_17(e.target.value)} style={styles.input} required min="0" />
+                                        </div>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="age18_39" style={styles.label}>Кількість декларацій (18-39 років)</label>
+                                            <input type="number" id="age18_39" value={age18_39} onChange={(e) => setAge18_39(e.target.value)} style={styles.input} required min="0" />
+                                        </div>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="age40_65" style={styles.label}>Кількість декларацій (40-65 років)</label>
+                                            <input type="number" id="age40_65" value={age40_65} onChange={(e) => setAge40_65(e.target.value)} style={styles.input} required min="0" />
+                                        </div>
+                                        <div style={styles.formGroup}>
+                                            <label htmlFor="age65plus" style={styles.label}>Кількість декларацій (65+ років)</label>
+                                            <input type="number" id="age65plus" value={age65plus} onChange={(e) => setAge65plus(e.target.value)} style={styles.input} required min="0" />
+                                        </div>
+                                        <div style={styles.buttonGroup}>
+                                            <button type="submit" style={{ ...styles.button, ...styles.primaryButton }}>
+                                                {editMode ? 'Оновити' : 'Додати'}
+                                            </button>
+                                            {editMode && (
+                                                <button type="button" onClick={cancelEdit} style={{ ...styles.button, ...styles.dangerButton }}>
+                                                    Скасувати
+                                                </button>
+                                            )}
+                                        </div>
+                                    </form>
+                                </section>
+                                <section style={styles.tableSection}>
+                                    <h2 style={{ fontSize: '1.5rem', marginBottom: '20px', borderBottom: '2px solid #ddd', paddingBottom: '10px' }}>
+                                        Керування даними
+                                    </h2>
+                                    <div style={{...styles.buttonGroup, marginBottom: '20px', justifyContent: 'flex-start'}}>
+                                        <button onClick={handleAdminLogout} style={{ ...styles.button, ...styles.secondaryButton }}>
+                                            <i className="fa-solid fa-right-from-bracket"></i> Вийти
+                                        </button>
+                                        <label htmlFor="importData" style={{ ...styles.button, ...styles.secondaryButton, cursor: 'pointer' }}>
+                                            <i className="fa-solid fa-file-import"></i> Імпортувати з CSV
+                                        </label>
+                                        <input type="file" id="importData" onChange={handleFileImport} accept=".csv" style={{ display: 'none' }} />
+                                        <button onClick={handleDataExport} style={{ ...styles.button, ...styles.secondaryButton }}>
+                                            <i className="fa-solid fa-file-export"></i> Експортувати в CSV
+                                        </button>
+                                        <button onClick={() => setShowConfirmModal(true)} style={{ ...styles.button, ...styles.dangerButton }}>
+                                            <i className="fa-solid fa-trash"></i> Видалити всі дані
+                                        </button>
+                                    </div>
+                                    {loading ? (
+                                        <div style={styles.loading}>Завантаження даних...</div>
+                                    ) : (
+                                        <div style={styles.tableContainer}>
+                                            <table style={styles.table}>
+                                                <thead style={styles.tableHeader}>
+                                                    <tr style={styles.tableRow}>
+                                                        <th style={styles.tableHeaderCell}>Лікар</th>
+                                                        <th style={styles.tableHeaderCell}>Амбулаторія</th>
+                                                        <th style={styles.tableHeaderCell}>0-5 років</th>
+                                                        <th style={styles.tableHeaderCell}>6-17 років</th>
+                                                        <th style={styles.tableHeaderCell}>18-39 років</th>
+                                                        <th style={styles.tableHeaderCell}>40-65 років</th>
+                                                        <th style={styles.tableHeaderCell}>65+ років</th>
+                                                        <th style={styles.tableHeaderCell}>Всього</th>
+                                                        <th style={styles.tableHeaderCell}>Дії</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {filteredDoctors.map(doctor => (
+                                                        <tr key={doctor.id} style={styles.tableRow}>
+                                                            <td style={styles.tableCell}>{doctor.doctor}</td>
+                                                            <td style={styles.tableCell}>{doctor.ambulatory}</td>
+                                                            <td style={styles.tableCell}>{doctor.age0_5}</td>
+                                                            <td style={styles.tableCell}>{doctor.age6_17}</td>
+                                                            <td style={styles.tableCell}>{doctor.age18_39}</td>
+                                                            <td style={styles.tableCell}>{doctor.age40_65}</td>
+                                                            <td style={styles.tableCell}>{doctor.age65plus}</td>
+                                                            <td style={styles.tableCell}>{doctor.total}</td>
+                                                            <td style={styles.tableCell}>
+                                                                <div style={styles.actionsCell}>
+                                                                    <span style={styles.editIcon} onClick={() => startEdit(doctor)}>
+                                                                        <i className="fa-regular fa-pen-to-square"></i>
+                                                                    </span>
+                                                                    <span style={styles.deleteIcon} onClick={() => deleteDoctor(doctor.id)}>
+                                                                        <i className="fa-regular fa-trash-can"></i>
+                                                                    </span>
+                                                                </div>
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    )}
+                                </section>
+                            </>
+                        )}
+                    </div>
+                )}
+                
+                {showConfirmModal && (
+                    <div style={styles.modalOverlay}>
+                        <div style={styles.modalContent}>
+                            <h3 style={{marginBottom: '10px'}}>Ви впевнені?</h3>
+                            <p style={{marginBottom: '20px'}}>Ця дія безповоротна. Всі дані будуть видалені з бази даних.</p>
+                            <div style={styles.buttonGroup}>
+                                <button onClick={handleClearAllData} style={{ ...styles.button, ...styles.dangerButton, flex: 1 }}>
+                                    Підтвердити видалення
+                                </button>
+                                <button onClick={() => setShowConfirmModal(false)} style={{ ...styles.button, ...styles.secondaryButton, flex: 1 }}>
+                                    Скасувати
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+            <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+        </div>
+    );
+};
+
+export default App;
